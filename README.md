@@ -1,43 +1,429 @@
-# Rails::Grpc::Client
+# Rails::Grpc::Client 🔗
 
-TODO: Delete this and the text below, and describe your gem
+Simple and powerful DSL for integrating Rails applications with Go gRPC microservices.
 
-Welcome to your new gem! In this directory, you'll find the files you need to be able to package up your Ruby library into a gem. Put your Ruby code in the file `lib/rails/grpc/client`. To experiment with that code, run `bin/console` for an interactive prompt.
+## Why This Gem?
+
+Rails (Ruby) + Go microservices architecture is common, but integrating them via gRPC requires boilerplate code. This gem provides a clean Rails-style DSL.
 
 ## Installation
 
-TODO: Replace `UPDATE_WITH_YOUR_GEM_NAME_IMMEDIATELY_AFTER_RELEASE_TO_RUBYGEMS_ORG` with your gem name right after releasing it to RubyGems.org. Please do not do it earlier due to security reasons. Alternatively, replace this section with instructions to install your gem from git if you don't plan to release to RubyGems.org.
-
-Install the gem and add to the application's Gemfile by executing:
-
-```bash
-bundle add UPDATE_WITH_YOUR_GEM_NAME_IMMEDIATELY_AFTER_RELEASE_TO_RUBYGEMS_ORG
+```ruby
+gem 'rails-grpc-client'
 ```
 
-If bundler is not being used to manage dependencies, install the gem by executing:
-
 ```bash
-gem install UPDATE_WITH_YOUR_GEM_NAME_IMMEDIATELY_AFTER_RELEASE_TO_RUBYGEMS_ORG
+bundle install
 ```
 
-## Usage
+## Quick Start
 
-TODO: Write usage instructions here
+### 1. Create Go gRPC Service
 
-## Development
+```proto
+// protos/user_service.proto
+syntax = "proto3";
 
-After checking out the repo, run `bin/setup` to install dependencies. Then, run `rake spec` to run the tests. You can also run `bin/console` for an interactive prompt that will allow you to experiment.
+package user;
 
-To install this gem onto your local machine, run `bundle exec rake install`. To release a new version, update the version number in `version.rb`, and then run `bundle exec rake release`, which will create a git tag for the version, push git commits and the created tag, and push the `.gem` file to [rubygems.org](https://rubygems.org).
+service UserService {
+  rpc GetUser (GetUserRequest) returns (GetUserResponse);
+  rpc ListUsers (ListUsersRequest) returns (ListUsersResponse);
+}
+
+message GetUserRequest {
+  int64 user_id = 1;
+}
+
+message GetUserResponse {
+  int64 id = 1;
+  string name = 2;
+  string email = 3;
+}
+
+message ListUsersRequest {
+  int32 page = 1;
+  int32 per_page = 2;
+}
+
+message ListUsersResponse {
+  repeated User users = 1;
+  int32 total = 2;
+}
+
+message User {
+  int64 id = 1;
+  string name = 2;
+  string email = 3;
+}
+```
+
+### 2. Compile Proto (one-time)
+
+```ruby
+# lib/tasks/grpc.rake
+namespace :grpc do
+  desc "Compile proto files"
+  task :compile do
+    Rails::Grpc::Client::Generator.compile_proto(
+      'protos/user_service.proto',
+      output_dir: 'lib/grpc'
+    )
+  end
+end
+```
+
+```bash
+rake grpc:compile
+```
+
+### 3. Create Rails Client
+
+```ruby
+# app/grpc_clients/user_service_client.rb
+class UserServiceClient < Rails::Grpc::Client::Base
+  proto_path "protos/user_service.proto"
+  service "User::UserService"
+  endpoint "localhost:50051"
+  
+  def get_user(user_id)
+    call(:GetUser, user_id: user_id)
+  end
+  
+  def list_users(page: 1, per_page: 20)
+    call(:ListUsers, page: page, per_page: per_page)
+  end
+end
+```
+
+### 4. Use in Rails
+
+```ruby
+# app/controllers/users_controller.rb
+class UsersController < ApplicationController
+  def show
+    client = UserServiceClient.new
+    user = client.get_user(params[:id])
+    
+    render json: {
+      id: user.id,
+      name: user.name,
+      email: user.email
+    }
+  rescue Rails::Grpc::Client::NotFoundError => e
+    render json: { error: 'User not found' }, status: :not_found
+  end
+  
+  def index
+    client = UserServiceClient.new
+    result = client.list_users(page: params[:page], per_page: 20)
+    
+    render json: {
+      users: result.users.map(&:to_h),
+      total: result.total
+    }
+  end
+end
+```
+
+## Features
+
+### ✅ Clean DSL
+
+```ruby
+class MyServiceClient < Rails::Grpc::Client::Base
+  proto_path "protos/my_service.proto"  # Proto file location
+  service "MyPackage::MyService"        # Service class name
+  endpoint "localhost:50051"            # gRPC endpoint
+end
+```
+
+### ✅ Error Handling
+
+```ruby
+begin
+  result = client.get_user(123)
+rescue Rails::Grpc::Client::NotFoundError
+  # 404 - resource not found
+rescue Rails::Grpc::Client::InvalidArgumentError
+  # 400 - invalid params
+rescue Rails::Grpc::Client::UnauthenticatedError
+  # 401 - auth failed
+rescue Rails::Grpc::Client::GrpcError => e
+  # Other gRPC errors
+  Rails.logger.error("gRPC error: #{e.message}")
+end
+```
+
+### ✅ Timeout Control
+
+```ruby
+# Global timeout
+Rails::Grpc::Client.configure do |config|
+  config.default_timeout = 10  # seconds
+end
+
+# Per-call timeout
+client.call(:GetUser, user_id: 123, timeout: 2)
+```
+
+### ✅ Connection Pooling
+
+```ruby
+class UserServiceClient < Rails::Grpc::Client::Base
+  proto_path "protos/user_service.proto"
+  service "User::UserService"
+  endpoint "localhost:50051"
+  
+  pool_size 10  # Maintain 10 connections
+end
+```
+
+## Real-World Example: Rails + Go Microservices
+
+### Architecture
+
+```
+┌─────────────┐      gRPC       ┌─────────────┐
+│             │  ───────────>    │             │
+│  Rails API  │   port 50051     │ Go Service  │
+│             │  <───────────    │ (Product)   │
+└─────────────┘                  └─────────────┘
+      │                                  │
+      │                                  │
+   PostgreSQL                        MongoDB
+```
+
+### Go Service (Product Service)
+
+```go
+// main.go
+package main
+
+import (
+    "context"
+    "log"
+    "net"
+    pb "myapp/proto"
+    "google.golang.org/grpc"
+)
+
+type server struct {
+    pb.UnimplementedProductServiceServer
+}
+
+func (s *server) GetProduct(ctx context.Context, req *pb.GetProductRequest) (*pb.Product, error) {
+    // Fetch from MongoDB
+    product := &pb.Product{
+        Id:    req.ProductId,
+        Name:  "Sample Product",
+        Price: 99.99,
+    }
+    return product, nil
+}
+
+func main() {
+    lis, _ := net.Listen("tcp", ":50051")
+    s := grpc.NewServer()
+    pb.RegisterProductServiceServer(s, &server{})
+    log.Println("gRPC server listening on :50051")
+    s.Serve(lis)
+}
+```
+
+### Rails Client
+
+```ruby
+# app/grpc_clients/product_service_client.rb
+class ProductServiceClient < Rails::Grpc::Client::Base
+  proto_path "protos/product_service.proto"
+  service "Product::ProductService"
+  endpoint ENV.fetch('PRODUCT_SERVICE_URL', 'localhost:50051')
+  
+  def get_product(product_id)
+    call(:GetProduct, product_id: product_id)
+  end
+  
+  def search_products(query:, page: 1, limit: 20)
+    call(:SearchProducts, 
+         query: query, 
+         page: page, 
+         limit: limit)
+  end
+end
+
+# app/controllers/api/products_controller.rb
+class Api::ProductsController < ApplicationController
+  def show
+    product = ProductServiceClient.new.get_product(params[:id])
+    render json: product.to_h
+  end
+end
+```
+
+## Configuration
+
+```ruby
+# config/initializers/grpc.rb
+Rails::Grpc::Client.configure do |config|
+  config.default_timeout = 5  # seconds
+end
+```
+
+## Rake Tasks
+
+```bash
+# Compile all proto files
+rake grpc:compile
+
+# Compile specific proto
+rake grpc:compile[protos/user_service.proto]
+
+# Test connection
+rake grpc:test_connection[localhost:50051]
+```
+
+## Testing
+
+```ruby
+# spec/grpc_clients/user_service_client_spec.rb
+RSpec.describe UserServiceClient do
+  describe "#get_user" do
+    it "fetches user from Go service" do
+      # Mock gRPC stub
+      stub = instance_double("User::UserService::Stub")
+      allow(UserServiceClient).to receive(:stub).and_return(stub)
+      
+      # Mock response
+      response = double('Response', id: 1, name: 'John', email: 'john@example.com')
+      allow(stub).to receive(:get_user).and_return(response)
+      
+      client = UserServiceClient.new
+      result = client.get_user(1)
+      
+      expect(result.id).to eq(1)
+      expect(result.name).to eq('John')
+    end
+  end
+end
+```
+
+## Use Cases
+
+### 1. Offload Heavy Computation to Go
+
+```ruby
+# Rails handles API, Go handles heavy processing
+class ImageProcessorClient < Rails::Grpc::Client::Base
+  proto_path "protos/image_service.proto"
+  service "Image::ImageService"
+  endpoint "localhost:50052"
+  
+  def resize_image(image_data, width:, height:)
+    call(:ResizeImage, 
+         image_data: image_data, 
+         width: width, 
+         height: height)
+  end
+end
+
+# Usage in Rails
+processed = ImageProcessorClient.new.resize_image(
+  File.read('image.jpg'),
+  width: 800,
+  height: 600
+)
+```
+
+### 2. Multi-Service Architecture
+
+```ruby
+# User service (Go)
+UserServiceClient.new.get_user(123)
+
+# Product service (Go)
+ProductServiceClient.new.get_product(456)
+
+# Order service (Rails)
+Order.create!(user_id: 123, product_id: 456)
+```
+
+### 3. Background Jobs
+
+```ruby
+class ProcessOrderJob < ApplicationJob
+  def perform(order_id)
+    order = Order.find(order_id)
+    
+    # Call Go payment service
+    payment_result = PaymentServiceClient.new.process_payment(
+      order_id: order.id,
+      amount: order.total
+    )
+    
+    if payment_result.success
+      order.update!(status: :paid)
+    end
+  end
+end
+```
+
+## Development Workflow
+
+### 1. Define Proto
+```bash
+# protos/my_service.proto
+```
+
+### 2. Compile Proto
+```bash
+rake grpc:compile
+```
+
+### 3. Create Client
+```ruby
+# app/grpc_clients/my_service_client.rb
+class MyServiceClient < Rails::Grpc::Client::Base
+  # ...
+end
+```
+
+### 4. Use in Rails
+```ruby
+MyServiceClient.new.call_method(...)
+```
+
+## Requirements
+
+- Ruby >= 3.0
+- Rails >= 6.0
+- Go gRPC service running
+- `grpc_tools_ruby_protoc` installed
+
+## Installation of gRPC Tools
+
+```bash
+gem install grpc
+gem install grpc-tools
+```
 
 ## Contributing
 
-Bug reports and pull requests are welcome on GitHub at https://github.com/[USERNAME]/rails-grpc-client. This project is intended to be a safe, welcoming space for collaboration, and contributors are expected to adhere to the [code of conduct](https://github.com/[USERNAME]/rails-grpc-client/blob/master/CODE_OF_CONDUCT.md).
+Bug reports and pull requests are welcome on GitHub at https://github.com/vvkuzmych/rails-grpc-client.
 
 ## License
 
 The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
 
-## Code of Conduct
+## Roadmap
 
-Everyone interacting in the Rails::Grpc::Client project's codebases, issue trackers, chat rooms and mailing lists is expected to follow the [code of conduct](https://github.com/[USERNAME]/rails-grpc-client/blob/master/CODE_OF_CONDUCT.md).
+- [ ] Connection pooling
+- [ ] Retry with exponential backoff
+- [ ] Circuit breaker pattern
+- [ ] Metrics and monitoring
+- [ ] Service discovery integration
+- [ ] TLS/SSL support
+- [ ] Streaming support (client/server/bidirectional)
+- [ ] Rails generators
+
+Created by Volodymyr Kuzmych 🚀
